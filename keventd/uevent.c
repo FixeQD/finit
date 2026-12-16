@@ -69,10 +69,15 @@ void cond_emit(const char *prefix, const char *rel, int set)
 	char cond[PATH_MAX];
 	char *dir;
 
-	if (!prefix || !rel || !*rel)
+	if (!prefix || !rel || !*rel) {
+		logit(LOG_DEBUG, "cond: skipping %s %s%s: missing prefix/path",
+		      set ? "set" : "clear", prefix ?: "", rel ?: "");
 		return;
+	}
 
 	snprintf(cond, sizeof(cond), "%s%s%s", _PATH_COND, prefix, rel);
+	logit(LOG_DEBUG, "cond: %s %s%s (%s)", set ? "set" : "clear",
+	      prefix, rel, cond);
 
 	/* mkpath is idempotent (EEXIST-tolerant) so just always call it. */
 	dir = strdupa(cond);
@@ -81,11 +86,23 @@ void cond_emit(const char *prefix, const char *rel, int set)
 		logit(LOG_WARNING, "Failed creating condition dir %s", dir);
 
 	if (set) {
-		if (symlink(_PATH_RECONF, cond) && errno != EEXIST)
-			logit(LOG_WARNING, "Failed setting %s%s condition", prefix, rel);
+		if (symlink(_PATH_RECONF, cond)) {
+			if (errno == EEXIST)
+				logit(LOG_DEBUG, "cond: %s%s already set", prefix, rel);
+			else
+				logit(LOG_WARNING, "Failed setting %s%s condition: %s",
+				      prefix, rel, strerror(errno));
+		}
 	} else {
-		if (erase(cond) && errno != ENOENT)
-			logit(LOG_WARNING, "Failed clearing %s%s condition", prefix, rel);
+		if (erase(cond)) {
+			if (errno == ENOENT)
+				logit(LOG_DEBUG, "cond: %s%s already clear", prefix, rel);
+			else
+				logit(LOG_WARNING, "Failed clearing %s%s condition: %s",
+				      prefix, rel, strerror(errno));
+		} else {
+			logit(LOG_DEBUG, "cond: cleared %s%s", prefix, rel);
+		}
 	}
 }
 
@@ -105,15 +122,24 @@ void class_cond(const struct uevent *ev, int set)
 	const char *sysname;
 	char rel[256];
 
-	if (!ev->subsystem || !ev->devpath)
+	if (!ev->subsystem || !ev->devpath) {
+		logit(LOG_DEBUG, "class_cond: skipping %s, subsys=%s devpath=%s",
+		      set ? "set" : "clear", ev->subsystem ?: "",
+		      ev->devpath ?: "");
 		return;
+	}
 
 	sysname = strrchr(ev->devpath, '/');
 	sysname = sysname ? sysname + 1 : ev->devpath;
-	if (!*sysname)
+	if (!*sysname) {
+		logit(LOG_DEBUG, "class_cond: skipping %s, empty sysname in %s",
+		      set ? "set" : "clear", ev->devpath);
 		return;
+	}
 
 	snprintf(rel, sizeof(rel), "%s/%s", ev->subsystem, sysname);
+	logit(LOG_DEBUG, "class_cond: %s %s from %s",
+	      set ? "set" : "clear", rel, ev->devpath);
 	cond_emit(COND_CLASS, rel, set);
 }
 
@@ -138,8 +164,11 @@ void driver_cond(const struct uevent *ev, int set)
 {
 	struct drv_bind *db;
 
-	if (!ev->driver)
+	if (!ev->driver) {
+		logit(LOG_DEBUG, "driver_cond: skipping %s, no DRIVER= in %s",
+		      set ? "bind" : "unbind", ev->devpath ?: "");
 		return;
+	}
 
 	TAILQ_FOREACH(db, &drv_binds, link) {
 		if (!strcmp(db->name, ev->driver))
@@ -149,23 +178,41 @@ void driver_cond(const struct uevent *ev, int set)
 	if (set) {
 		if (!db) {
 			db = calloc(1, sizeof(*db));
-			if (!db)
+			if (!db) {
+				logit(LOG_DEBUG, "driver_cond: %s: calloc failed, emitting unrefcounted bind",
+				      ev->driver);
 				goto emit;
+			}
 			db->name = strdup(ev->driver);
 			if (!db->name) {
+				logit(LOG_DEBUG, "driver_cond: %s: strdup failed, emitting unrefcounted bind",
+				      ev->driver);
 				free(db);
 				goto emit;
 			}
 			TAILQ_INSERT_TAIL(&drv_binds, db, link);
 		}
-		if (db->count++)
+		if (db->count++) {
+			logit(LOG_DEBUG, "driver_cond: %s bind refcount=%zu (%s), condition already asserted",
+			      ev->driver, db->count, ev->devpath ?: "");
 			return;
+		}
+		logit(LOG_DEBUG, "driver_cond: %s first bind (%s), asserting condition",
+		      ev->driver, ev->devpath ?: "");
 	} else if (db) {
-		if (--db->count)
+		if (--db->count) {
+			logit(LOG_DEBUG, "driver_cond: %s unbind refcount=%zu (%s), condition stays asserted",
+			      ev->driver, db->count, ev->devpath ?: "");
 			return;
+		}
+		logit(LOG_DEBUG, "driver_cond: %s last unbind (%s), clearing condition",
+		      ev->driver, ev->devpath ?: "");
 		TAILQ_REMOVE(&drv_binds, db, link);
 		free(db->name);
 		free(db);
+	} else {
+		logit(LOG_DEBUG, "driver_cond: %s unbind (%s) without tracked bind, emitting clear",
+		      ev->driver, ev->devpath ?: "");
 	}
 emit:
 	cond_emit(COND_DRIVER, ev->driver, set);
@@ -303,13 +350,19 @@ int uevent_parse(char *buf, size_t len, struct uevent *ev)
 
 	/* Find ACTION@DEVPATH separator */
 	at = strchr(buf, '@');
-	if (!at)
+	if (!at) {
+		logit(LOG_DEBUG, "uevent_parse: malformed message, no '@' in %.64s", buf);
 		return -1;
+	}
 
 	/* Split action and devpath */
 	*at = 0;
 	ev->action = parse_action(buf);
 	ev->devpath = at + 1;
+	if (ev->action == ACT_UNKNOWN)
+		logit(LOG_DEBUG, "uevent_parse: unknown action '%s' for %s", buf, ev->devpath);
+	if (!*ev->devpath)
+		logit(LOG_DEBUG, "uevent_parse: empty devpath for action '%s'", buf);
 
 	/* Skip past the header to the key=value pairs */
 	hdrlen = strlen(buf) + 1 + strlen(ev->devpath) + 1;
@@ -334,6 +387,9 @@ int uevent_parse(char *buf, size_t len, struct uevent *ev)
 			break;
 
 		eq = strchr(line, '=');
+		if (!eq)
+			logit(LOG_DEBUG, "uevent_parse: ignoring keyless field '%s' in %s",
+			      line, ev->devpath);
 		if (eq) {
 			*eq = 0;
 			eq++;
@@ -365,12 +421,22 @@ int uevent_parse(char *buf, size_t len, struct uevent *ev)
 				ev->env_val[ev->nenv] = eq;
 				/* alloc flags stay 0: buffer pointers, never freed */
 				ev->nenv++;
+			} else {
+				logit(LOG_DEBUG, "uevent_parse: env store full (%d), dropping %s=%s",
+				      UEVENT_ENV_MAX, line, eq);
 			}
 		}
 
 		i += strlen(line) + (eq ? strlen(eq) + 1 : 1) + 1;
 	}
 
+	logit(LOG_DEBUG,
+	      "uevent_parse: %s@%s seq=%s subsys=%s devname=%s devtype=%s "
+	      "major=%d minor=%d driver=%s modalias=%s firmware=%s env=%d",
+	      uevent_action_str(ev->action), ev->devpath, ev->seqnum ?: "",
+	      ev->subsystem ?: "", ev->devname ?: "", ev->devtype ?: "",
+	      ev->major, ev->minor, ev->driver ?: "", ev->modalias ?: "",
+	      ev->firmware ?: "", ev->nenv);
 	return 0;
 }
 
@@ -403,11 +469,18 @@ int uevent_setenv(struct uevent *ev, const char *key, const char *val)
 	/* Update value of an existing key */
 	for (i = 0; i < ev->nenv; i++) {
 		if (!strcmp(ev->env_key[i], key)) {
-			if (!strcmp(ev->env_val[i], val))
+			if (!strcmp(ev->env_val[i], val)) {
+				logit(LOG_DEBUG, "uevent_setenv: %s unchanged (%s)",
+				      key, val);
 				return 0;
+			}
 			v = strdup(val);
-			if (!v)
+			if (!v) {
+				logit(LOG_DEBUG, "uevent_setenv: strdup(%s) failed", key);
 				return -1;
+			}
+			logit(LOG_DEBUG, "uevent_setenv: %s: %s -> %s",
+			      key, ev->env_val[i], val);
 			if (ev->env_val_alloc[i])
 				free(ev->env_val[i]);
 			ev->env_val[i]       = v;
@@ -417,17 +490,22 @@ int uevent_setenv(struct uevent *ev, const char *key, const char *val)
 	}
 
 	/* Add new key — both key and value are heap-allocated */
-	if (ev->nenv >= UEVENT_ENV_MAX)
+	if (ev->nenv >= UEVENT_ENV_MAX) {
+		logit(LOG_DEBUG, "uevent_setenv: env store full (%d), cannot add %s=%s",
+		      UEVENT_ENV_MAX, key, val);
 		return -1;
+	}
 
 	i = ev->nenv;
 	ev->env_key[i] = strdup(key);
 	ev->env_val[i] = strdup(val);
 	if (!ev->env_key[i] || !ev->env_val[i]) {
+		logit(LOG_DEBUG, "uevent_setenv: strdup failed adding %s=%s", key, val);
 		free(ev->env_key[i]);
 		free(ev->env_val[i]);
 		return -1;
 	}
+	logit(LOG_DEBUG, "uevent_setenv: added %s=%s", key, val);
 	ev->env_key_alloc[i] = 1;
 	ev->env_val_alloc[i] = 1;
 	ev->nenv++;
@@ -500,11 +578,21 @@ static struct devrule *find_rule(struct uevent *ev)
 				continue;
 		}
 
+		logit(LOG_DEBUG,
+		      "find_rule: %s/%s matched subsystem=%s pattern=%s mode=%04o uid=%u gid=%u",
+		      ev->subsystem ?: "", ev->devname ?: "",
+		      rule->subsystem ?: "(any)", rule->pattern ?: "(any)",
+		      (unsigned)rule->mode, rule->uid, rule->gid);
 		return rule;
 	}
 
 	/* Return last rule as default */
-	return &devrules[NELEMS(devrules) - 1];
+	rule = &devrules[NELEMS(devrules) - 1];
+	logit(LOG_DEBUG,
+	      "find_rule: %s/%s no match, using default fallback mode=%04o uid=%u gid=%u",
+	      ev->subsystem ?: "", ev->devname ?: "",
+	      (unsigned)rule->mode, rule->uid, rule->gid);
+	return rule;
 }
 
 /*
@@ -552,14 +640,21 @@ static int symlink_relative_target(const char *link, const char *node,
 		if (!l[1])
 			break;
 		ret = snprintf(buf + off, len - off, "../");
-		if (ret < 0 || (size_t)ret >= len - off)
+		if (ret < 0 || (size_t)ret >= len - off) {
+			logit(LOG_DEBUG, "symlink_relative_target: %s -> %s: target buffer too small",
+			      link, node);
 			return -1;
+		}
 		off += ret;
 	}
 
 	ret = snprintf(buf + off, len - off, "%s", n);
-	if (ret < 0 || (size_t)ret >= len - off)
+	if (ret < 0 || (size_t)ret >= len - off) {
+		logit(LOG_DEBUG, "symlink_relative_target: %s -> %s: target buffer too small",
+		      link, node);
 		return -1;
+	}
+	logit(LOG_DEBUG, "symlink_relative_target: /dev/%s -> %s", link, buf);
 	return 0;
 }
 
@@ -574,13 +669,22 @@ int devnode_add(struct uevent *ev)
 	char *dir;
 	mode_t mode;
 	dev_t dev;
+	uid_t uid;
+	gid_t gid;
 	int rc;
 
-	if (!ev->devname || ev->major < 0 || ev->minor < 0)
+	if (!ev->devname || ev->major < 0 || ev->minor < 0) {
+		logit(LOG_DEBUG,
+		      "devnode_add: skipping %s, devname=%s major=%d minor=%d",
+		      ev->devpath ?: "", ev->devname ?: "", ev->major, ev->minor);
 		return -1;
+	}
 
 	/* NAME= in a rule overrides the kernel-supplied device name */
 	devname = ev->applied.name ?: ev->devname;
+	if (ev->applied.name && strcmp(ev->applied.name, ev->devname))
+		logit(LOG_DEBUG, "devnode_add: NAME=%s overrides DEVNAME=%s",
+		      ev->applied.name, ev->devname);
 	snprintf(path, sizeof(path), "/dev/%s", devname);
 
 	/* Create parent directories if needed (e.g., /dev/input/) */
@@ -597,10 +701,19 @@ int devnode_add(struct uevent *ev)
 	/* Built-in table provides defaults; rules engine may override */
 	rule = find_rule(ev);
 	mode = ev->applied.has_mode  ? ev->applied.mode : rule->mode;
+	uid  = ev->applied.has_owner ? ev->applied.uid : rule->uid;
+	gid  = ev->applied.has_group ? ev->applied.gid : rule->gid;
 	dev  = makedev(ev->major, ev->minor);
+	logit(LOG_DEBUG,
+	      "devnode_add: %s (%d:%d) subsys=%s mode=%04o uid=%u gid=%u (%s ownership, %s mode)",
+	      path, ev->major, ev->minor, ev->subsystem ?: "",
+	      (unsigned)(mode & 07777), uid, gid,
+	      ev->applied.has_owner || ev->applied.has_group ? "rule" : "builtin",
+	      ev->applied.has_mode ? "rule" : "builtin");
 
 	/* Remove existing node if present */
-	unlink(path);
+	if (!unlink(path))
+		logit(LOG_DEBUG, "devnode_add: replacing existing node %s", path);
 
 	/* Create device node */
 	if (ev->subsystem && !strcmp(ev->subsystem, "block"))
@@ -620,16 +733,13 @@ int devnode_add(struct uevent *ev)
 		logit(LOG_WARNING, "Failed chmod %s: %s", path, strerror(errno));
 
 	/* Set ownership */
-	{
-		uid_t uid = ev->applied.has_owner ? ev->applied.uid : rule->uid;
-		gid_t gid = ev->applied.has_group ? ev->applied.gid : rule->gid;
+	if (chown(path, uid, gid))
+		logit(LOG_WARNING, "Failed chown %s to %u:%u: %s",
+		      path, uid, gid, strerror(errno));
 
-		if (chown(path, uid, gid))
-			logit(LOG_WARNING, "Failed chown %s: %s", path, strerror(errno));
-	}
-
-	logit(LOG_DEBUG, "Created %s (%d:%d) mode %04o",
-	      path, ev->major, ev->minor, mode & ~S_IFMT);
+	logit(LOG_DEBUG, "Created %s (%d:%d) mode %04o uid=%u gid=%u devpath=%s",
+	      path, ev->major, ev->minor, mode & ~S_IFMT, uid, gid,
+	      ev->devpath ?: "");
 
 	/* Set dev/ condition using the actual node name */
 	dev_cond(devname, 1);
@@ -645,22 +755,32 @@ int devnode_del(struct uevent *ev)
 	const char *devname;
 	char path[PATH_MAX];
 
-	if (!ev->devname)
+	if (!ev->devname) {
+		logit(LOG_DEBUG, "devnode_del: skipping %s, no devname", ev->devpath ?: "");
 		return -1;
+	}
 
 	/* Mirror devnode_add: NAME= overrides the kernel-supplied name */
 	devname = ev->applied.name ?: ev->devname;
 	snprintf(path, sizeof(path), "/dev/%s", devname);
+	if (ev->applied.name && strcmp(ev->applied.name, ev->devname))
+		logit(LOG_DEBUG, "devnode_del: NAME=%s overrides DEVNAME=%s",
+		      ev->applied.name, ev->devname);
 
 	/* Clear dev/ condition first */
 	dev_cond(devname, 0);
 
-	if (unlink(path) && errno != ENOENT) {
+	if (unlink(path)) {
+		if (errno == ENOENT) {
+			logit(LOG_DEBUG, "devnode_del: %s already gone (%s)",
+			      path, ev->devpath ?: "");
+			return 0;
+		}
 		logit(LOG_WARNING, "Failed removing %s: %s", path, strerror(errno));
 		return -1;
 	}
 
-	logit(LOG_DEBUG, "Removed %s", path);
+	logit(LOG_DEBUG, "Removed %s (%s)", path, ev->devpath ?: "");
 	return 0;
 }
 
@@ -676,12 +796,22 @@ int netdev_add(struct uevent *ev)
 {
 	const char *new_name;
 
-	if (!ev->devname)
+	if (!ev->devname) {
+		logit(LOG_DEBUG, "netdev_add: skipping %s, no devname", ev->devpath ?: "");
 		return -1;
+	}
 
 	new_name = ev->applied.name;
 
-	if (new_name && strcmp(ev->devname, new_name)) {
+	if (!new_name || !strcmp(ev->devname, new_name)) {
+		logit(LOG_DEBUG, "netdev_add: %s: no rename requested (%s)",
+		      ev->devname, new_name ?: "no NAME= rule");
+		return 0;
+	}
+
+	logit(LOG_DEBUG, "netdev_add: renaming %s -> %s (%s)",
+	      ev->devname, new_name, ev->devpath ?: "");
+	{
 		struct ifreq ifr;
 		int sock, rc;
 
@@ -718,13 +848,18 @@ static void symlink_track(const char *devpath, const char *linkpath)
 	struct dev_symlink *sl;
 
 	sl = malloc(sizeof(*sl));
-	if (!sl)
+	if (!sl) {
+		logit(LOG_DEBUG, "symlink_track: malloc failed, cannot track %s -> %s",
+		      linkpath, devpath);
 		return;
+	}
 
 	sl->devpath = strdup(devpath);
 	sl->linkpath = strdup(linkpath);
 
 	if (!sl->devpath || !sl->linkpath) {
+		logit(LOG_DEBUG, "symlink_track: strdup failed, cannot track %s -> %s",
+		      linkpath, devpath);
 		free(sl->devpath);
 		free(sl->linkpath);
 		free(sl);
@@ -732,6 +867,7 @@ static void symlink_track(const char *devpath, const char *linkpath)
 	}
 
 	TAILQ_INSERT_TAIL(&symlinks, sl, link);
+	logit(LOG_DEBUG, "symlink_track: tracking %s for %s", linkpath, devpath);
 }
 
 /*
@@ -742,20 +878,29 @@ static int symlink_create(const char *target, const char *link, const char *devp
 	char *dir;
 	int rc;
 
+	logit(LOG_DEBUG, "symlink_create: %s -> %s (%s)", link, target, devpath);
 	/* Create parent directories */
 	dir = strdupa(link);
 	dir = dirname(dir);
 	rc = mkpath(dir, 0755);
-	if (rc && errno != EEXIST)
+	if (rc && errno != EEXIST) {
+		logit(LOG_DEBUG, "symlink_create: mkpath(%s) failed: %s",
+		      dir, strerror(errno));
 		return -1;
+	}
 
 	/* Remove existing link */
-	unlink(link);
+	if (!unlink(link))
+		logit(LOG_DEBUG, "symlink_create: replacing existing link %s", link);
 
 	/* Create symlink */
 	if (symlink(target, link)) {
-		if (errno != EEXIST)
+		if (errno != EEXIST) {
+			logit(LOG_DEBUG, "symlink_create: symlink(%s -> %s) failed: %s",
+			      link, target, strerror(errno));
 			return -1;
+		}
+		logit(LOG_DEBUG, "symlink_create: %s already exists, keeping it", link);
 	}
 
 	/* Track for removal */
@@ -789,9 +934,15 @@ static int disk_serial_id(struct uevent *ev, char *id, size_t len)
 		sysfs_read_file(path, serial, sizeof(serial));
 	}
 
+	logit(LOG_DEBUG, "disk_serial_id: %s vendor='%s' model='%s' serial='%s'",
+	      ev->devpath ?: "", vendor, model, serial);
+
 	/* Need at least model or serial */
-	if (!model[0] && !serial[0])
+	if (!model[0] && !serial[0]) {
+		logit(LOG_DEBUG, "disk_serial_id: %s: no model/serial in sysfs, no by-id link",
+		      ev->devpath ?: "");
 		return -1;
+	}
 
 	/* Clean up strings - replace spaces with underscores */
 	for (p = vendor; *p; p++)
@@ -817,6 +968,7 @@ static int disk_serial_id(struct uevent *ev, char *id, size_t len)
 	else
 		snprintf(id, len, "%s", model);
 
+	logit(LOG_DEBUG, "disk_serial_id: %s -> by-id id=%s", ev->devpath ?: "", id);
 	return 0;
 }
 
@@ -831,12 +983,16 @@ static int disk_path_id(struct uevent *ev, char *id, size_t len)
 	const char *p;
 
 	/* Find last component before block/ */
-	p = strstr(ev->devpath, "/block/");
-	if (!p)
+	p = ev->devpath ? strstr(ev->devpath, "/block/") : NULL;
+	if (!p) {
+		logit(LOG_DEBUG, "disk_path_id: %s: no /block/ in devpath, no by-path link",
+		      ev->devpath ?: "");
 		return -1;
+	}
 
 	/* Use subsystem and devname */
-	snprintf(id, len, "%s-%s", ev->subsystem ?: "disk", ev->devname);
+	snprintf(id, len, "%s-%s", ev->subsystem ?: "disk", ev->devname ?: "");
+	logit(LOG_DEBUG, "disk_path_id: %s -> by-path id=%s", ev->devpath, id);
 
 	return 0;
 }
@@ -850,12 +1006,16 @@ static int symlink_add_disk(struct uevent *ev)
 	char target[PATH_MAX], link[PATH_MAX], id[256];
 	const char *name, *devtype;
 
-	if (!ev->devname)
+	if (!ev->devname) {
+		logit(LOG_DEBUG, "symlink_add_disk: skipping %s, no devname",
+		      ev->devpath ?: "");
 		return -1;
+	}
 
 	/* Get basename for relative link */
 	name = strrchr(ev->devname, '/');
 	name = name ? name + 1 : ev->devname;
+	logit(LOG_DEBUG, "symlink_add_disk: %s devname=%s", ev->devpath ?: "", name);
 
 	/*
 	 * by-id: serial-based identifier.
@@ -863,13 +1023,19 @@ static int symlink_add_disk(struct uevent *ev)
 	 * clobber its by-id link, partitions get theirs from the udev rules instead.
 	 */
 	devtype = uevent_getenv(ev, "DEVTYPE");
-	if (devtype && !strcmp(devtype, "partition"))
+	if (devtype && !strcmp(devtype, "partition")) {
+		logit(LOG_DEBUG, "symlink_add_disk: %s is a partition, skipping by-id link",
+		      ev->devpath ?: "");
 		goto path;
+	}
 
 	if (!disk_serial_id(ev, id, sizeof(id))) {
 		snprintf(target, sizeof(target), "../../%s", name);
 		snprintf(link, sizeof(link), "/dev/disk/by-id/%s", id);
 		symlink_create(target, link, ev->devpath);
+	} else {
+		logit(LOG_DEBUG, "symlink_add_disk: %s: no serial id, no by-id link",
+		      ev->devpath ?: "");
 	}
 
 path:
@@ -878,6 +1044,9 @@ path:
 		snprintf(target, sizeof(target), "../../%s", name);
 		snprintf(link, sizeof(link), "/dev/disk/by-path/%s", id);
 		symlink_create(target, link, ev->devpath);
+	} else {
+		logit(LOG_DEBUG, "symlink_add_disk: %s: no path id, no by-path link",
+		      ev->devpath ?: "");
 	}
 
 	return 0;
@@ -894,16 +1063,24 @@ static int symlink_add_input(struct uevent *ev)
 	const char *devname;
 	char *p;
 
-	if (!ev->devname)
+	if (!ev->devname) {
+		logit(LOG_DEBUG, "symlink_add_input: skipping %s, no devname",
+		      ev->devpath ?: "");
 		return -1;
+	}
 
 	devname = strrchr(ev->devname, '/');
 	devname = devname ? devname + 1 : ev->devname;
 
 	/* Read device name */
-	snprintf(path, sizeof(path), "/sys%s/device/name", ev->devpath);
-	if (sysfs_read_file(path, name, sizeof(name)))
+	snprintf(path, sizeof(path), "/sys%s/device/name", ev->devpath ?: "");
+	if (sysfs_read_file(path, name, sizeof(name))) {
+		logit(LOG_DEBUG, "symlink_add_input: cannot read %s, no by-id/by-path links",
+		      path);
 		return -1;
+	}
+	logit(LOG_DEBUG, "symlink_add_input: %s devname=%s name='%s'",
+	      ev->devpath ?: "", devname, name);
 
 	/* Clean up name */
 	for (p = name; *p; p++) {
@@ -917,14 +1094,19 @@ static int symlink_add_input(struct uevent *ev)
 	symlink_create(target, link, ev->devpath);
 
 	/* by-path: physical path (if available) */
-	snprintf(path, sizeof(path), "/sys%s/device/phys", ev->devpath);
+	snprintf(path, sizeof(path), "/sys%s/device/phys", ev->devpath ?: "");
 	if (!sysfs_read_file(path, phys, sizeof(phys))) {
 		for (p = phys; *p; p++) {
 			if (*p == ' ' || *p == '/')
 				*p = '_';
 		}
+		logit(LOG_DEBUG, "symlink_add_input: %s phys='%s'",
+		      ev->devpath ?: "", phys);
 		snprintf(link, sizeof(link), "/dev/input/by-path/%s", phys);
 		symlink_create(target, link, ev->devpath);
+	} else {
+		logit(LOG_DEBUG, "symlink_add_input: %s: no phys in sysfs, no by-path link",
+		      ev->devpath ?: "");
 	}
 
 	return 0;
@@ -945,6 +1127,7 @@ void symlink_write_db(const char *devpath, FILE *fp)
 		const char *rel = sl->linkpath;
 		if (!strncmp(rel, "/dev/", 5))
 			rel += 5;
+		logit(LOG_DEBUG, "symlink_write_db: %s += S:%s", devpath, rel);
 		fprintf(fp, "S:%s\n", rel);
 	}
 }
@@ -956,12 +1139,19 @@ int symlink_add(struct uevent *ev)
 {
 	int i;
 
+	logit(LOG_DEBUG, "symlink_add: %s subsys=%s devname=%s rule-symlinks=%d",
+	      ev->devpath ?: "", ev->subsystem ?: "", ev->devname ?: "",
+	      ev->applied.nsymlinks);
+
 	/* Built-in subsystem symlinks */
 	if (ev->subsystem) {
 		if (!strcmp(ev->subsystem, "block"))
 			symlink_add_disk(ev);
 		else if (!strcmp(ev->subsystem, "input"))
 			symlink_add_input(ev);
+		else
+			logit(LOG_DEBUG, "symlink_add: %s: no built-in symlinks for subsystem %s",
+			      ev->devpath ?: "", ev->subsystem);
 	}
 
 	/* SYMLINK+= from matched rules */
@@ -970,12 +1160,20 @@ int symlink_add(struct uevent *ev)
 		char link[PATH_MAX], target[PATH_MAX];
 
 		sl = ev->applied.symlinks[i];
-		if (!sl || !*sl)
+		if (!sl || !*sl) {
+			logit(LOG_DEBUG, "symlink_add: %s: empty rule symlink #%d skipped",
+			      ev->devpath ?: "", i);
 			continue;
+		}
 
 		devname = ev->applied.name ?: ev->devname;
-		if (!devname)
+		if (!devname) {
+			logit(LOG_DEBUG, "symlink_add: %s: rule symlink %s skipped, no devname",
+			      ev->devpath ?: "", sl);
 			continue;
+		}
+		logit(LOG_DEBUG, "symlink_add: %s: rule symlink %s for node %s",
+		      ev->devpath ?: "", sl, devname);
 
 		/*
 		 * The node lives at /dev/<devname>, which is not necessarily
@@ -1000,14 +1198,21 @@ int symlink_add(struct uevent *ev)
 int symlink_del(struct uevent *ev)
 {
 	struct dev_symlink *sl, *tmp;
+	int removed = 0;
 
-	if (!ev->devpath)
+	if (!ev->devpath) {
+		logit(LOG_DEBUG, "symlink_del: skipping, no devpath (devname=%s)",
+		      ev->devname ?: "");
 		return -1;
+	}
 
 	TAILQ_FOREACH_SAFE(sl, &symlinks, link, tmp) {
 		if (!strcmp(sl->devpath, ev->devpath)) {
-			unlink(sl->linkpath);
-			logit(LOG_DEBUG, "Removed symlink %s", sl->linkpath);
+			if (unlink(sl->linkpath) && errno != ENOENT)
+				logit(LOG_DEBUG, "symlink_del: unlink %s failed: %s",
+				      sl->linkpath, strerror(errno));
+			logit(LOG_DEBUG, "Removed symlink %s (%s)", sl->linkpath, ev->devpath);
+			removed++;
 
 			TAILQ_REMOVE(&symlinks, sl, link);
 			free(sl->devpath);
@@ -1016,6 +1221,8 @@ int symlink_del(struct uevent *ev)
 		}
 	}
 
+	logit(LOG_DEBUG, "symlink_del: %s: %d tracked symlink(s) removed%s",
+	      ev->devpath, removed, removed ? "" : " (none tracked)");
 	return 0;
 }
 
@@ -1050,10 +1257,15 @@ int firmware_load(struct uevent *ev)
 	int fd_fw = -1, fd_data = -1;
 	int ok = 0, found = 0;
 	ssize_t n;
-	size_t i;
+	size_t i, total_written = 0;
 
-	if (!ev->firmware || !ev->devpath)
+	if (!ev->firmware || !ev->devpath) {
+		logit(LOG_DEBUG, "firmware_load: skipping, firmware=%s devpath=%s",
+		      ev->firmware ?: "", ev->devpath ?: "");
 		return -1;
+	}
+	logit(LOG_DEBUG, "firmware_load: %s requested by %s",
+	      ev->firmware, ev->devpath);
 
 	/*
 	 * Build sysfs paths up front so the fail label can always write
@@ -1075,8 +1287,11 @@ int firmware_load(struct uevent *ev)
 
 		if (fexist(fwpath)) {
 			found = 1;
+			logit(LOG_DEBUG, "firmware_load: %s found at %s (kernel %s)",
+			      ev->firmware, fwpath, uts.release);
 			break;
 		}
+		logit(LOG_DEBUG, "firmware_load: %s not at %s", ev->firmware, fwpath);
 	}
 
 	if (!found) {
@@ -1130,9 +1345,12 @@ int firmware_load(struct uevent *ev)
 				goto fail;
 			}
 			total += w;
+			total_written += w;
 		}
 	}
 
+	logit(LOG_DEBUG, "firmware_load: %s: wrote %zu byte(s) to %s",
+	      ev->firmware, total_written, data);
 	ok = 1;
 
 fail:
@@ -1162,8 +1380,10 @@ int modprobe_load(const char *modalias)
 	pid_t pid;
 	int   status = 0;
 
-	if (!modalias)
+	if (!modalias) {
+		logit(LOG_DEBUG, "modprobe_load: skipping, no modalias");
 		return -1;
+	}
 
 	logit(LOG_DEBUG, "Loading module for %s", modalias);
 
@@ -1181,8 +1401,18 @@ int modprobe_load(const char *modalias)
 	while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
 		;
 
-	if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+	if (!WIFEXITED(status)) {
+		logit(LOG_DEBUG, "modprobe_load: modprobe for %s (pid %d) did not exit normally, status=0x%x",
+		      modalias, (int)pid, status);
 		return -1;
+	}
+	if (WEXITSTATUS(status) != 0) {
+		logit(LOG_DEBUG, "modprobe_load: modprobe for %s (pid %d) exited %d",
+		      modalias, (int)pid, WEXITSTATUS(status));
+		return -1;
+	}
+	logit(LOG_DEBUG, "modprobe_load: module for %s loaded (pid %d)",
+	      modalias, (int)pid);
 	return 0;
 }
 
@@ -1216,17 +1446,23 @@ static int coldplug_cb(const char *path, const struct stat *st,
 
 	if (trigger_glob) {
 		char syspath[PATH_MAX];
-		char subsys[64];
+		char subsys[64] = "";
 
 		/* Strip "/uevent" to get the device directory */
 		snprintf(syspath, sizeof(syspath), "%.*s",
 			 (int)(len - 7), path);
 		if (sysfs_read_subsystem(syspath, subsys, sizeof(subsys)) < 0 ||
-		    fnmatch(trigger_glob, subsys, 0))
+		    fnmatch(trigger_glob, subsys, 0)) {
+			logit(LOG_DEBUG, "coldplug: %s skipped, subsystem '%s' does not match '%s'",
+			      path, subsys, trigger_glob);
 			return 0;
+		}
 	}
 
-	fnwrite((char *)trigger_action, "%s", path);
+	logit(LOG_DEBUG, "coldplug: triggering %s via %s", trigger_action, path);
+	if (fnwrite((char *)trigger_action, "%s", path) < 0)
+		logit(LOG_DEBUG, "coldplug: writing '%s' to %s failed: %s",
+		      trigger_action, path, strerror(errno));
 
 	return 0;
 }
